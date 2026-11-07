@@ -19,6 +19,7 @@ dependencies = [
     "langgraph>=1.2.19",
     "langsmith>=0.14.16",
     "python-dotenv>=1.2.4",
+    "rich>=15.0.0",
 ]
 
 [project.scripts]
