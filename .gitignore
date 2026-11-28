@@ -13,3 +13,6 @@ wheels/
 .env
 
 *.db
+
+
+chroma_db/
