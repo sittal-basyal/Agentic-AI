@@ -1,283 +1,103 @@
-from typing import TypedDict, Annotated
+"""
+Backend for the LangGraph chatbot.
+
+Plain Python only (standard library + the existing modules) - no web
+framework. The Streamlit frontend simply imports and calls these functions.
+"""
+
 import os
-import requests
+import tempfile
+import uuid
 
-from dotenv import load_dotenv
+# config must be imported first: it loads the .env file so every API key
+# is available before the LLM / embedding / search clients are created.
+import config
 
-from langchain_core.messages import BaseMessage, SystemMessage
-from langchain_core.tools import tool
-from langchain.chat_models import init_chat_model
-from langchain_tavily import TavilySearch
+# langchain-google-genai looks for GOOGLE_API_KEY; the project stores the
+# key as GEMINI_API_KEY, so mirror it if needed.
+if config.GEMINI_API_KEY:
+    os.environ.setdefault("GOOGLE_API_KEY", config.GEMINI_API_KEY)
 
-from langgraph.graph import StateGraph, START, END, add_messages
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.prebuilt import ToolNode, tools_condition
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-import rag
-
-load_dotenv()
-
-
-# --------------------------------
-# 1. API Keys
-# --------------------------------
-
-API_KEY = os.getenv("OPENWEATHER_API_KEY")
+from graph.builder import build_graph
+from rag.ingestion.pipeline import ingest_pdf
 
 
-# --------------------------------
-# 2. Weather Tool
-# --------------------------------
-
-@tool
-def get_weather(city: str) -> str:
-    """Get the current weather of a given city."""
-
-    if not API_KEY:
-        return "OpenWeather API key is missing."
-
-    url = "https://api.openweathermap.org/data/2.5/weather"
-
-    try:
-        response = requests.get(
-            url,
-            params={
-                "q": city,
-                "appid": API_KEY,
-                "units": "metric"
-            },
-            timeout=10
-        )
-
-        data = response.json()
-
-        if response.status_code != 200:
-            return f"Weather error: {data.get('message', 'Unknown error')}"
-
-        temp = data["main"]["temp"]
-        description = data["weather"][0]["description"]
-
-        return f"Weather in {city}: {description}, {temp}°C"
-
-    except requests.RequestException as error:
-        return f"Weather request failed: {error}"
+# The compiled graph is built once and reused. Its in-memory checkpointer
+# is what remembers each conversation (thread) between messages.
+_chatbot = None
 
 
-# --------------------------------
-# 3. Calculator Tool
-# --------------------------------
-
-@tool
-def calculator(
-    first_num: float,
-    second_num: float,
-    operation: str
-) -> str:
-    """Perform basic arithmetic: add, sub, mul, div."""
-
-    try:
-
-        if operation == "add":
-            result = first_num + second_num
-
-        elif operation == "sub":
-            result = first_num - second_num
-
-        elif operation == "mul":
-            result = first_num * second_num
-
-        elif operation == "div":
-
-            if second_num == 0:
-                return "Error: Division by zero is not allowed."
-
-            result = first_num / second_num
-
-        else:
-            return "Unsupported operation."
-
-        return str(result)
-
-    except Exception as error:
-        return f"Calculator error: {error}"
+def _get_chatbot():
+    global _chatbot
+    if _chatbot is None:
+        _chatbot = build_graph()
+    return _chatbot
 
 
-# --------------------------------
-# 4. Tavily Search Tool
-# --------------------------------
-
-search_tool = TavilySearch(
-    max_results=3,
-    topic="general"
-)
+def new_thread_id() -> str:
+    """Create an id for a fresh conversation."""
+    return uuid.uuid4().hex
 
 
-# --------------------------------
-# 5. RAG Tool
-# --------------------------------
-
-@tool
-def rag_tool(query: str) -> str:
-    """Search uploaded PDF documents and retrieve relevant information."""
-
-    vector_store = rag.get_vector_store()
-
-    retriever = vector_store.as_retriever(
-        search_type="mmr",
-        search_kwargs={"k": 4}
+def _text_of(message) -> str:
+    """Return a message's content as plain text."""
+    content = message.content
+    if isinstance(content, str):
+        return content
+    # Some providers return a list of content blocks
+    return "".join(
+        block.get("text", "") if isinstance(block, dict) else str(block)
+        for block in content
     )
 
-    docs = retriever.invoke(query)
 
-    if not docs:
-        return "No relevant context found in uploaded documents."
+def chat(user_message: str, thread_id: str) -> dict:
+    """
+    Send one user message through the graph.
 
-    results = []
+    Returns:
+        {"reply": str, "tools_used": [tool names called during this turn]}
+    """
+    result = _get_chatbot().invoke(
+        {"messages": [HumanMessage(content=user_message)]},
+        config={"configurable": {"thread_id": thread_id}},
+    )
 
-    for doc in docs:
+    messages = result["messages"]
 
-        
-        page = doc.metadata.get("page")
-        page_number = page + 1 if isinstance(page, int) else "Unknown"
+    # Only look at messages produced after the latest user message
+    last_human = max(
+        i for i, m in enumerate(messages) if isinstance(m, HumanMessage)
+    )
+    this_turn = messages[last_human + 1:]
 
-        results.append(
-            f"""
-Source: {doc.metadata.get('source', 'Unknown')}
-Page: {page_number}
+    tools_used = []
+    for m in this_turn:
+        if isinstance(m, ToolMessage) and m.name and m.name not in tools_used:
+            tools_used.append(m.name)
 
-Content:
-{doc.page_content}
-"""
-        )
+    final_ai = next(
+        (m for m in reversed(this_turn) if isinstance(m, AIMessage)), None
+    )
+    reply = _text_of(final_ai) if final_ai else ""
 
-    return "\n\n".join(results)
-
-
-# --------------------------------
-# 6. Register Tools
-# --------------------------------
-
-tools = [
-    get_weather,
-    search_tool,
-    calculator,
-    rag_tool
-]
+    return {"reply": reply, "tools_used": tools_used}
 
 
-# --------------------------------
-# 7. Initialize LLM
-# --------------------------------
+def upload_pdf(file_bytes: bytes, filename: str) -> int:
+    """
+    Ingest an uploaded PDF into the vector store.
 
-llm = init_chat_model(
-    "groq:openai/gpt-oss-20b"
-)
+    Returns the number of chunks stored.
+    """
+    # The loader needs a real file path, so write the bytes to a temp file
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp.write(file_bytes)
+        tmp_path = tmp.name
 
-llm_with_tools = llm.bind_tools(tools)
-
-
-# --------------------------------
-# 8. Define State
-# --------------------------------
-
-class ChatState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
-
-
-# --------------------------------
-# 9. System Message
-# --------------------------------
-
-SYSTEM_MESSAGE = SystemMessage(
-    content="""
-You are an AI assistant with access to tools.
-
-Rules:
-
-1. When the user asks about uploaded PDFs,
-   you MUST use rag_tool to retrieve relevant context.
-
-2. Answer document-related questions using
-   the retrieved context.
-
-3. If the retrieved context does not contain
-   the requested information, clearly say so.
-
-4. Never claim to have read a document if
-   you haven't retrieved its content.
-
-5. Use the calculator tool for mathematical
-   calculations when appropriate.
-
-6. Use the weather tool for weather-related queries.
-
-7. Use Tavily search for current information
-   that requires web searching.
-
-8. For general questions, answer normally.
-
-9. Do not invent information from uploaded documents.
-"""
-)
-
-
-# --------------------------------
-# 10. Chat Node
-# --------------------------------
-
-def chat_node(state: ChatState):
-
-    messages = [
-        SYSTEM_MESSAGE,
-        *state["messages"]
-    ]
-
-    response = llm_with_tools.invoke(messages)
-
-    return {
-        "messages": [response]
-    }
-
-
-# --------------------------------
-# 11. Build Graph
-# --------------------------------
-
-graph = StateGraph(ChatState)
-
-graph.add_node("chat_node", chat_node)
-
-graph.add_node(
-    "tools",
-    ToolNode(tools=tools)
-)
-
-
-# --------------------------------
-# 12. Graph Edges
-# --------------------------------
-
-graph.add_edge(START, "chat_node")
-
-graph.add_conditional_edges(
-    "chat_node",
-    tools_condition
-)
-
-graph.add_edge("tools", "chat_node")
-
-
-# --------------------------------
-# 13. Checkpointer
-# --------------------------------
-
-checkpointer = InMemorySaver()
-
-
-# --------------------------------
-# 14. Compile Chatbot
-# --------------------------------
-
-chatbot = graph.compile(
-    checkpointer=checkpointer
-)
+    try:
+        return ingest_pdf(tmp_path, original_filename=filename)
+    finally:
+        os.remove(tmp_path)

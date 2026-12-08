@@ -1,213 +1,92 @@
+"""
+Streamlit frontend for the LangGraph chatbot.
+
+Run with:  streamlit run frontend.py
+"""
 
 import streamlit as st
-import tempfile
-import os
-import uuid
-import hashlib
 
-from backend import chatbot
-from rag import ingest_pdf
+import backend
 
+TOOL_LABELS = {
+    "get_weather": "🌦️ Weather",
+    "calculator": "🧮 Calculator",
+    "rag_tool": "📄 PDF search",
+    "tavily_search": "🌐 Web search",
+}
 
-# --------------------------------
-# 1. Page Configuration
-# --------------------------------
-
-st.set_page_config(
-    page_title="AI Agent Chatbot",
-    page_icon="🤖",
-    layout="wide"
-)
-
-st.title("🤖 AI Agent Chatbot")
-st.caption("Chat with AI, upload PDFs, search the web and more.")
+st.set_page_config(page_title="LangGraph Chatbot", page_icon="🤖")
 
 
-# --------------------------------
-# 2. Session State Initialization
-# --------------------------------
-
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
+# ---------- session state ----------
 if "thread_id" not in st.session_state:
-    st.session_state.thread_id = str(uuid.uuid4())
-
-if "processed_files" not in st.session_state:
-    st.session_state.processed_files = set()
-
-
-# --------------------------------
-# 3. Helper Functions
-# --------------------------------
-
-def extract_response(response):
-    """Extract readable text from the chatbot response."""
-
-    messages = response.get("messages", [])
-
-    if not messages:
-        return "I couldn't generate a response."
-
-    answer = messages[-1].content
-
-    if isinstance(answer, str):
-        return answer
-
-    if isinstance(answer, list):
-        text_parts = []
-
-        for block in answer:
-            if isinstance(block, dict):
-                text = block.get("text", "")
-                if text:
-                    text_parts.append(text)
-            elif isinstance(block, str):
-                text_parts.append(block)
-
-        return "\n".join(text_parts)
-
-    return str(answer)
+    st.session_state.thread_id = backend.new_thread_id()
+if "history" not in st.session_state:
+    st.session_state.history = []  # [{"role", "content", "tools"}]
+if "ingested_files" not in st.session_state:
+    st.session_state.ingested_files = set()
 
 
-def process_pdf(uploaded_file):
-    """Save uploaded PDF temporarily and ingest it into ChromaDB."""
-
-    file_bytes = uploaded_file.getvalue()
-
-    file_hash = hashlib.sha256(file_bytes).hexdigest()
-
-    if file_hash in st.session_state.processed_files:
-        st.info(f"{uploaded_file.name} is already processed.")
-        return
-
-    temp_path = None
-
-    try:
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=".pdf"
-        ) as temp_file:
-
-            temp_file.write(file_bytes)
-            temp_path = temp_file.name
-
-        with st.spinner(f"Processing {uploaded_file.name}..."):
-
-            chunk_count = ingest_pdf(
-                temp_path,
-                original_filename=uploaded_file.name
-            )
-
-        st.session_state.processed_files.add(file_hash)
-
-        st.success(
-            f"{uploaded_file.name} processed successfully! "
-            f"Stored {chunk_count} chunks."
-        )
-
-    except Exception as error:
-        st.error(f"Failed to process {uploaded_file.name}: {error}")
-
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+def render_tools(tools_used):
+    if tools_used:
+        labels = [TOOL_LABELS.get(t, t) for t in tools_used]
+        st.caption("Used: " + " · ".join(labels))
 
 
-# --------------------------------
-# 4. Sidebar
-# --------------------------------
-
+# ---------- sidebar ----------
 with st.sidebar:
+    st.header("📄 Documents")
+    uploaded = st.file_uploader("Upload a PDF to chat with", type="pdf")
 
-    st.header("📄 Upload Documents")
-
-    uploaded_files = st.file_uploader(
-        "Upload your PDF files",
-        type=["pdf"],
-        accept_multiple_files=True
-    )
-
-    if st.button("Process PDFs", use_container_width=True):
-
-        if not uploaded_files:
-            st.warning("Please upload at least one PDF.")
-
+    if uploaded is not None:
+        file_key = f"{uploaded.name}-{uploaded.size}"
+        if file_key not in st.session_state.ingested_files:
+            with st.spinner("Reading and indexing PDF..."):
+                try:
+                    chunks = backend.upload_pdf(uploaded.getvalue(), uploaded.name)
+                    st.session_state.ingested_files.add(file_key)
+                    st.success(f"Indexed {uploaded.name} ({chunks} chunks)")
+                except Exception as error:
+                    st.error(f"Could not process PDF: {error}")
         else:
-            for uploaded_file in uploaded_files:
-                process_pdf(uploaded_file)
+            st.success(f"{uploaded.name} is indexed")
 
     st.divider()
-
-    st.subheader("💬 Conversation")
-
-    if st.button("➕ New Chat", use_container_width=True):
-
-        st.session_state.messages = []
-        st.session_state.thread_id = str(uuid.uuid4())
-
+    if st.button("➕ New chat", use_container_width=True):
+        st.session_state.thread_id = backend.new_thread_id()
+        st.session_state.history = []
         st.rerun()
 
+    st.caption(f"Thread: {st.session_state.thread_id[:8]}")
 
-# --------------------------------
-# 5. Display Chat History
-# --------------------------------
 
-for message in st.session_state.messages:
+# ---------- chat area ----------
+st.title("🤖 LangGraph Chatbot")
+st.caption("Ask anything — it can search the web, check weather, calculate, and read your PDFs.")
 
+for message in st.session_state.history:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
+        render_tools(message.get("tools"))
 
+prompt = st.chat_input("Type your message...")
 
-# --------------------------------
-# 6. Chat Input
-# --------------------------------
-
-user_input = st.chat_input("Ask me anything...")
-
-if user_input:
-
-    # Save and display user message
-    st.session_state.messages.append({
-        "role": "user",
-        "content": user_input
-    })
-
+if prompt:
+    st.session_state.history.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
-        st.markdown(user_input)
+        st.markdown(prompt)
 
-    # Generate assistant response
     with st.chat_message("assistant"):
-
         with st.spinner("Thinking..."):
-
             try:
-
-                response = chatbot.invoke(
-                    {
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": user_input
-                            }
-                        ]
-                    },
-                    config={
-                        "configurable": {
-                            "thread_id": st.session_state.thread_id
-                        }
-                    }
-                )
-
-                answer = extract_response(response)
-
-                st.markdown(answer)
-
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": answer
-                })
-
+                result = backend.chat(prompt, st.session_state.thread_id)
+                reply, tools_used = result["reply"], result["tools_used"]
             except Exception as error:
+                reply, tools_used = f"⚠️ Something went wrong: {error}", []
 
-                st.error(f"Something went wrong: {error}")
+        st.markdown(reply)
+        render_tools(tools_used)
+
+    st.session_state.history.append(
+        {"role": "assistant", "content": reply, "tools": tools_used}
+    )
